@@ -10,6 +10,11 @@ from opendbc.car.interfaces import CarControllerBase, V_CRUISE_MAX
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 
+# APA: LaRefAng_No_Req signal range (mrad) for steering angle commands.
+# 12-bit unsigned with factor=0.05, offset=-102.4. Max raw=4095 -> 102.35 mrad.
+# Using 102.4 causes raw=4096 which overflows 12 bits to 0 -> sign flip to -102.4!
+APA_ANGLE_MRAD_MAX = 102.35  # max encodable value (4095 * 0.05 - 102.4)
+
 # CAN FD limits:
 # Limit to average banked road since safety doesn't have the roll
 AVERAGE_ROAD_ROLL = 0.06  # ~3.4 degrees, 6% superelevation. higher actual roll raises lateral acceleration
@@ -65,6 +70,7 @@ class CarController(CarControllerBase):
     self.CAN = fordcan.CanBus(CP)
 
     self.apply_curvature_last = 0
+    self.apply_angle_last = 0.
     self.anti_overshoot_curvature_last = 0
     self.accel = 0.0
     self.gas = 0.0
@@ -94,42 +100,83 @@ class CarController(CarControllerBase):
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.main, CS.buttons_stock_values, resume=True))
     # if stock lane centering isn't off, send a button press to toggle it off
     # the stock system checks for steering pressed, and eventually disengages cruise control
-    elif CS.acc_tja_status_stock_values["Tja_D_Stat"] != 0 and (self.frame % CarControllerParams.ACC_UI_STEP) == 0:
+    # Skip in APA mode: the stock IPMA is still present and reports TJA standby, so this
+    # would repeatedly toggle ACC off on startup.
+    elif not (self.CP.flags & FordFlags.APA) and \
+         CS.acc_tja_status_stock_values["Tja_D_Stat"] != 0 and (self.frame % CarControllerParams.ACC_UI_STEP) == 0:
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, tja_toggle=True))
 
     ### lateral control ###
-    # send steer msg at 20Hz
-    if (self.frame % CarControllerParams.STEER_STEP) == 0:
-      # Bronco and some other cars consistently overshoot curv requests
-      # Apply some deadzone + smoothing convergence to avoid oscillations
-      if self.CP.carFingerprint in (CAR.FORD_BRONCO_SPORT_MK1, CAR.FORD_F_150_MK14):
-        self.anti_overshoot_curvature_last = anti_overshoot(actuators.curvature, self.anti_overshoot_curvature_last, CS.out.vEgoRaw)
-        apply_curvature = self.anti_overshoot_curvature_last
-      else:
-        apply_curvature = actuators.curvature
+    if self.CP.flags & FordFlags.APA:
+      # APA steering for Edge via Lane_Assist_Data1 (0x3CA) at 33Hz.
+      # Send action=2 whenever latActive, action=7 (idle) otherwise.
+      # check_relay=true in panda safety blocks IPMA's 0x3CA from bus 2->0 so the PSCM
+      # only sees our messages (matching the working C2 branch fwd_hook behavior).
+      # LaActAvail_D_Actl transitions to 3 in response to receiving action=2.
 
-      # apply rate limits, curvature error limit, and clip to signal range
-      current_curvature = -CS.out.yawRate / max(CS.out.vEgoRaw, 0.1)
+      if (self.frame % CarControllerParams.APA_STEER_STEP) == 0:
+        # Only steer when PSCM is APA-ready (lkas_state 2=available, 3=active tracking).
+        # Matches old C2 branch: `if enabled and lkas_state in [2,3]: action = lkas_action`
+        apa_active = CC.latActive and CS.lkas_state in (2, 3)
+        if apa_active:
+          # PID lateral control: actuators.torque is the PID output (-1..1) which includes
+          # feedforward (desired_angle / APA_MAX_STEER_DEG) + P/I corrections for tracking error.
+          # Map to APA mrad range. The PID provides damping that prevents the saturation-driven
+          # oscillation seen with pure feedforward (LatControlAngle).
+          angle_mrad = float(np.clip(actuators.torque * APA_ANGLE_MRAD_MAX,
+                                     -APA_ANGLE_MRAD_MAX, APA_ANGLE_MRAD_MAX))
+        else:
+          angle_mrad = 0.
+        self.apply_angle_last = angle_mrad
+        # Send curvature only when active -- the PSCM may interpret the curvature field
+        # even during idle (action=7), and large curvature from turns can trigger faults.
+        can_sends.append(fordcan.create_apa_steer_command(self.packer, self.CAN, angle_mrad, apa_active,
+                                                          curvature=actuators.curvature if apa_active else 0.))
 
-      self.apply_curvature_last = apply_ford_curvature_limits(apply_curvature, self.apply_curvature_last, current_curvature,
-                                                              CS.out.vEgoRaw, 0., CC.latActive, self.CP)
+      # Debug: log APA state every 1 second (100 frames at 100Hz)
+      if (self.frame % 100) == 0:
+        print(f"APA: lat={CC.latActive} torque={actuators.torque:.3f} sent={self.apply_angle_last:.1f}mrad "
+              f"steer={CS.out.steeringAngleDeg:.1f}deg desDeg={actuators.steeringAngleDeg:.1f} v={CS.out.vEgo:.1f} "
+              f"lkas={CS.lkas_state} fT={CS.out.steerFaultTemporary} fP={CS.out.steerFaultPermanent}")
 
-      if self.CP.flags & FordFlags.CANFD:
-        # TODO: extended mode
-        # Ford uses four individual signals to dictate how to drive to the car. Curvature alone (limited to 0.02m/s^2)
-        # can actuate the steering for a large portion of any lateral movements. However, in order to get further control on
-        # steer actuation, the other three signals are necessary. Ford controls vehicles differently than most other makes.
-        # A detailed explanation on ford control can be found here:
-        # https://www.f150gen14.com/forum/threads/introducing-bluepilot-a-ford-specific-fork-for-comma3x-openpilot.24241/#post-457706
-        mode = 1 if CC.latActive else 0
-        counter = (self.frame // CarControllerParams.STEER_STEP) % 0x10
-        can_sends.append(fordcan.create_lat_ctl2_msg(self.packer, self.CAN, mode, 0., 0., -self.apply_curvature_last, 0., counter))
-      else:
-        can_sends.append(fordcan.create_lat_ctl_msg(self.packer, self.CAN, CC.latActive, 0., 0., -self.apply_curvature_last, 0.))
+      # NOTE: Do NOT send 0x3D3 (LateralMotionControl) in APA mode.
+      # The 2018 Edge PSCM doesn't support LCA and faults (LaActDeny=1) when
+      # receiving unexpected 0x3D3 messages. The old working C2 branch only sent 0x3CA.
 
-    # send lka msg at 33Hz
-    if (self.frame % CarControllerParams.LKA_STEP) == 0:
-      can_sends.append(fordcan.create_lka_msg(self.packer, self.CAN))
+    else:
+      # LCA curvature-based steering for all other supported Ford vehicles
+      # send steer msg at 20Hz
+      if (self.frame % CarControllerParams.STEER_STEP) == 0:
+        # Bronco and some other cars consistently overshoot curv requests
+        # Apply some deadzone + smoothing convergence to avoid oscillations
+        if self.CP.carFingerprint in (CAR.FORD_BRONCO_SPORT_MK1, CAR.FORD_F_150_MK14):
+          self.anti_overshoot_curvature_last = anti_overshoot(actuators.curvature, self.anti_overshoot_curvature_last, CS.out.vEgoRaw)
+          apply_curvature = self.anti_overshoot_curvature_last
+        else:
+          apply_curvature = actuators.curvature
+
+        # apply rate limits, curvature error limit, and clip to signal range
+        current_curvature = -CS.out.yawRate / max(CS.out.vEgoRaw, 0.1)
+
+        self.apply_curvature_last = apply_ford_curvature_limits(apply_curvature, self.apply_curvature_last, current_curvature,
+                                                                CS.out.vEgoRaw, 0., CC.latActive, self.CP)
+
+        if self.CP.flags & FordFlags.CANFD:
+          # TODO: extended mode
+          # Ford uses four individual signals to dictate how to drive to the car. Curvature alone (limited to 0.02m/s^2)
+          # can actuate the steering for a large portion of any lateral movements. However, in order to get further control on
+          # steer actuation, the other three signals are necessary. Ford controls vehicles differently than most other makes.
+          # A detailed explanation on ford control can be found here:
+          # https://www.f150gen14.com/forum/threads/introducing-bluepilot-a-ford-specific-fork-for-comma3x-openpilot.24241/#post-457706
+          mode = 1 if CC.latActive else 0
+          counter = (self.frame // CarControllerParams.STEER_STEP) % 0x10
+          can_sends.append(fordcan.create_lat_ctl2_msg(self.packer, self.CAN, mode, 0., 0., -self.apply_curvature_last, 0., counter))
+        else:
+          can_sends.append(fordcan.create_lat_ctl_msg(self.packer, self.CAN, CC.latActive, 0., 0., -self.apply_curvature_last, 0.))
+
+      # send lka msg at 33Hz
+      if (self.frame % CarControllerParams.LKA_STEP) == 0:
+        can_sends.append(fordcan.create_lka_msg(self.packer, self.CAN))
 
     ### longitudinal control ###
     # send acc msg at 50Hz
@@ -175,19 +222,26 @@ class CarController(CarControllerBase):
     ### ui ###
     send_ui = (self.main_on_last != main_on) or (self.lkas_enabled_last != CC.latActive) or (self.steer_alert_last != steer_alert)
     # send lkas ui msg at 1Hz or if ui state changes
-    if (self.frame % CarControllerParams.LKAS_UI_STEP) == 0 or send_ui:
-      can_sends.append(fordcan.create_lkas_ui_msg(self.packer, self.CAN, main_on, CC.latActive, steer_alert, hud_control, CS.lkas_status_stock_values))
+    # In APA mode, the stock IPMA's 0x3D8 passes through via fwd (no longer blocked),
+    # so we don't send our own to avoid bus collisions and flashing lane markings.
+    if not (self.CP.flags & FordFlags.APA):
+      if (self.frame % CarControllerParams.LKAS_UI_STEP) == 0 or send_ui:
+        can_sends.append(fordcan.create_lkas_ui_msg(self.packer, self.CAN, main_on, CC.latActive, steer_alert, hud_control, CS.lkas_status_stock_values))
 
     # send acc ui msg at 5Hz or if ui state changes
-    if hud_control.leadDistanceBars != self.lead_distance_bars_last:
-      send_ui = True
-      self.distance_bar_frame = self.frame
+    # Skip in APA mode: the stock ACC module sends its own ACCDATA_3 on bus 0.
+    # Sending a second copy from openpilot causes the IPC to see conflicting values,
+    # making the follow distance bars flash.
+    if not (self.CP.flags & FordFlags.APA):
+      if hud_control.leadDistanceBars != self.lead_distance_bars_last:
+        send_ui = True
+        self.distance_bar_frame = self.frame
 
-    if (self.frame % CarControllerParams.ACC_UI_STEP) == 0 or send_ui:
-      show_distance_bars = self.frame - self.distance_bar_frame < 400
-      can_sends.append(fordcan.create_acc_ui_msg(self.packer, self.CAN, self.CP, main_on, CC.latActive,
-                                                 fcw_alert, CS.out.cruiseState.standstill, show_distance_bars,
-                                                 hud_control, CS.acc_tja_status_stock_values))
+      if (self.frame % CarControllerParams.ACC_UI_STEP) == 0 or send_ui:
+        show_distance_bars = self.frame - self.distance_bar_frame < 400
+        can_sends.append(fordcan.create_acc_ui_msg(self.packer, self.CAN, self.CP, main_on, CC.latActive,
+                                                   fcw_alert, CS.out.cruiseState.standstill, show_distance_bars,
+                                                   hud_control, CS.acc_tja_status_stock_values))
 
     self.main_on_last = main_on
     self.lkas_enabled_last = CC.latActive

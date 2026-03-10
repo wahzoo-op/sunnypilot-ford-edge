@@ -33,6 +33,44 @@ def calculate_lat_ctl2_checksum(mode: int, counter: int, dat: bytearray) -> int:
   return 0xFF - (checksum & 0xFF)
 
 
+def create_apa_steer_command(packer, CAN: CanBus, angle: float, enabled: bool, curvature: float = 0.):
+  """
+  Creates a CAN message for Ford APA (Active Park Assist) angle-based steering.
+
+  Used on Ford Edge (APA_CAR). Sends a direct angle command to the PSCM via
+  Lane_Assist_Data1. Action 2=LkaStandIntervLeft, 4=LkaStandIntervRight allow
+  the PSCM to track the requested angle when LaActAvail_D_Actl is 2 or 3.
+
+  Frequency is 33Hz.
+  """
+  if enabled:
+    # action=2 (LkaStandIntervLeft) works bidirectionally on the 2015-19 Edge PSCM --
+    # the PSCM steers in the direction dictated by the signed LaRefAng_No_Req angle.
+    # action=4 (LkaStandIntervRight) triggers LaActDeny_B_Actl=1 on this PSCM,
+    # causing it to refuse commands for most of the drive. Always use action=2.
+    action = 2
+    ldw_stats = 3
+    ldw_intns = 2
+  else:
+    # action=7 (NotUsed/idle) matches the IPMA's idle state and the working C2 branch
+    # behavior (which sent action=0xf, masked to 7 in the 3-bit field). Keeps the PSCM
+    # in APA-ready mode between active steering commands. Lkas_Alert=0xe (LdwActvStats=3,
+    # LdwActvIntns=2) is also sent always, matching the C2 branch.
+    action = 7
+    ldw_stats = 3
+    ldw_intns = 2
+  values = {
+    "LkaActvStats_D2_Req": action,
+    "LaRefAng_No_Req": angle,
+    "LaCurvature_No_Calc": curvature,
+    "LdwActvStats_D_Req": ldw_stats,
+    "LdwActvIntns_D_Req": ldw_intns,
+    "LkaDrvOvrrd_D_Rq": 0,
+    "LaRampType_B_Req": 0,
+  }
+  return packer.make_can_msg("Lane_Assist_Data1", CAN.main, values)
+
+
 def create_lka_msg(packer, CAN: CanBus):
   """
   Creates an empty CAN message for the Ford LKA Command.

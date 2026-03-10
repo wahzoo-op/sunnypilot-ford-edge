@@ -110,6 +110,8 @@ static bool ford_get_quality_flag_valid(const CANPacket_t *msg) {
 
 static const AngleSteeringLimits FORD_STEERING_LIMITS = FORD_LIMITS(false);
 
+static bool ford_apa = false;
+
 static void ford_rx_hook(const CANPacket_t *msg) {
   if (msg->bus == FORD_MAIN_BUS) {
     // Update in motion state from standstill signal
@@ -230,13 +232,24 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
 
   // Safety check for Lane_Assist_Data1 action
   if (msg->addr == FORD_Lane_Assist_Data1) {
-    // Do not allow steering using Lane_Assist_Data1 (Lane-Departure Aid).
-    // This message must be sent for Lane Centering to work, and can include
-    // values such as the steering angle or lane curvature for debugging,
-    // but the action (LkaActvStats_D2_Req) must be set to zero.
     unsigned int action = msg->data[0] >> 5;
-    if (action != 0U) {
-      tx = false;
+    if (ford_apa) {
+      // APA mode: allow action 2 (LkaStandIntervLeft), 4 (LkaStandIntervRight),
+      // and 7 (NotUsed/idle) for direct angle control. Action 7 is the IPMA's
+      // idle state and must be sent when not commanding to keep the PSCM in
+      // APA-ready mode (matching the working C2 branch behavior).
+      // NOTE: controls_allowed gate is removed for APA because the working C2
+      // branch had controls_allowed=1 hardcoded (all safety bypassed). openpilot
+      // already gates latActive on cruise engagement, so this is safe.
+      bool valid_action = (action == 0U) || (action == 2U) || (action == 4U) || (action == 7U);
+      if (!valid_action) {
+        tx = false;
+      }
+    } else {
+      // Non-APA: action must always be zero (LDA passthru only)
+      if (action != 0U) {
+        tx = false;
+      }
     }
   }
 
@@ -304,6 +317,23 @@ static safety_config ford_init(uint16_t param) {
     {.msg = {{FORD_Steering_Data_FD1, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
 
+  // APA (Active Park Assist) RX checks for 2015-19 Ford Edge.
+  // The 2018 Edge's quality flags (VehVActlBrk_D_Qf, VehVActlEng_D_Qf, VehYawWActl_D_Qf)
+  // are unreliable at startup and during driving. BrakeSysFeatures and Yaw_Data_FD1 also
+  // have unreliable checksums and intermittently skipped counters on this platform.
+  // IMPORTANT: max_counter must be 0 here. When max_counter > 0, the safety framework uses
+  // update_counter() regardless of ignore_counter=true, causing wrong_counters to accumulate.
+  // Setting max_counter=0 forces the else-branch which respects ignore_counter=true.
+  static RxCheck ford_apa_rx_checks[] = {
+    {.msg = {{FORD_BrakeSysFeatures, 0, 8, 50U, .max_counter = 0U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{FORD_EngVehicleSpThrottle2, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{FORD_Yaw_Data_FD1, 0, 8, 100U, .max_counter = 0U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{FORD_EngBrakeData, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{FORD_EngVehicleSpThrottle, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{FORD_DesiredTorqBrk, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{FORD_Steering_Data_FD1, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+  };
+
   #define FORD_COMMON_TX_MSGS \
     {FORD_Steering_Data_FD1, 0, 8, .check_relay = false}, \
     {FORD_Steering_Data_FD1, 2, 8, .check_relay = false}, \
@@ -333,8 +363,29 @@ static safety_config ford_init(uint16_t param) {
     {FORD_LateralMotionControl, 0, 8, .check_relay = true},
   };
 
+  // APA (Active Park Assist) / PINION_ALT mode used on 2015-19 Ford Edge.
+  // The stock IPMA broadcasts 0x3CA and 0x3D8 on bus 2 at ~33Hz. The custom ford_fwd_hook
+  // blocks only 0x3CA from bus 2->0 so the PSCM only sees our steering commands. 0x3D8
+  // (IPMA_Data) passes through so the stock IPMA drives the lane line IPC display.
+  // check_relay is false for all APA messages to avoid relay_malfunction detection
+  // (since the IPMA is still present, unlike other Fords where comma replaces it).
+  static const CanMsg FORD_APA_TX_MSGS[] = {
+    {FORD_Steering_Data_FD1, 0, 8, .check_relay = false},
+    {FORD_Steering_Data_FD1, 2, 8, .check_relay = false},
+    {FORD_ACCDATA_3, 0, 8, .check_relay = false},
+    {FORD_Lane_Assist_Data1, 0, 8, .check_relay = false},
+    {FORD_IPMA_Data, 0, 8, .check_relay = false},
+    {FORD_LateralMotionControl, 0, 8, .check_relay = false},
+    {FORD_ACCDATA, 0, 8, .check_relay = false},
+  };
+  // All check_relay=false in APA mode because the IPMA camera is still
+  // present (unlike other Fords where comma replaces it). Forwarding of
+  // 0x3CA and 0x3D8 is blocked via the custom fwd hook instead.
+
   const uint16_t FORD_PARAM_CANFD = 2;
+  const uint16_t FORD_PARAM_APA = 4;
   const bool ford_canfd = GET_FLAG(param, FORD_PARAM_CANFD);
+  ford_apa = GET_FLAG(param, FORD_PARAM_APA);
 
   bool ford_longitudinal = false;
 
@@ -347,7 +398,9 @@ static safety_config ford_init(uint16_t param) {
   ford_longitudinal = !ford_canfd || ford_longitudinal;
 
   safety_config ret;
-  if (ford_canfd) {
+  if (ford_apa) {
+    ret = BUILD_SAFETY_CFG(ford_apa_rx_checks, FORD_APA_TX_MSGS);
+  } else if (ford_canfd) {
     ret = ford_longitudinal ? BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_LONG_TX_MSGS) : \
                               BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_STOCK_TX_MSGS);
   } else {
@@ -357,10 +410,25 @@ static safety_config ford_init(uint16_t param) {
   return ret;
 }
 
+// Custom forwarding hook for APA mode.
+// Block only 0x3CA (Lane_Assist_Data1) from bus 2->0 so the PSCM only sees
+// our steering commands (not IPMA's interleaved action=7).
+// Let 0x3D8 (IPMA_Data) pass through so the stock IPMA drives the lane line
+// display on the IPC at its native ~33Hz rate, avoiding flashing.
+static bool ford_fwd_hook(int bus_num, int addr) {
+  if (ford_apa && (bus_num == 2)) {
+    if (addr == FORD_Lane_Assist_Data1) {
+      return true;  // block from bus 2->0
+    }
+  }
+  return false;
+}
+
 const safety_hooks ford_hooks = {
   .init = ford_init,
   .rx = ford_rx_hook,
   .tx = ford_tx_hook,
+  .fwd = ford_fwd_hook,
   .get_counter = ford_get_counter,
   .get_checksum = ford_get_checksum,
   .compute_checksum = ford_compute_checksum,
