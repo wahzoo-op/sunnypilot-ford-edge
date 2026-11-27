@@ -946,9 +946,11 @@ FW_VERSIONS = {
       b'8S102-T90-A050\x00\x00',
       b'8S102-T90-A060\x00\x00',
       b'8S102-T90-A070\x00\x00',
+      b'8S102-3BM-A020\x00\x00',  # 2026 Passport
     ],
     (Ecu.fwdRadar, 0x18dab0f1, None): [
       b'8S302-T90-A040\x00\x00',
+      b'8S302-3BM-A020\x00\x00',  # 2026 Passport
     ],
   },
   CAR.HONDA_ACCORD_11G: {
