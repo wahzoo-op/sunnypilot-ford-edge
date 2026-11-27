@@ -258,7 +258,10 @@ class CAR(Platforms):
     {Bus.pt: 'acura_rdx_2020_can_generated'},
   )
   HONDA_PILOT_4G = HondaBoschCANFDPlatformConfig(
-    [HondaCarDocs("Honda Pilot 2023-25", "All")],
+    [
+      HondaCarDocs("Honda Pilot 2023-25", "All"),
+      HondaCarDocs("Honda Passport 2026", "All"),
+    ],
     CarSpecs(mass=4660 * CV.LB_TO_KG, wheelbase=2.89, centerToFrontRatio=0.442, steerRatio=17.5),
   )
   # mid-model refresh
