@@ -1187,6 +1187,16 @@
     ],
     "package": "All"
   },
+  "Honda Passport 2026": {
+    "platform": "HONDA_PASSPORT_4G",
+    "make": "Honda",
+    "brand": "honda",
+    "model": "Passport",
+    "year": [
+      "2026"
+    ],
+    "package": "All"
+  },
   "Honda Pilot 2016-22": {
     "platform": "HONDA_PILOT",
     "make": "Honda",
