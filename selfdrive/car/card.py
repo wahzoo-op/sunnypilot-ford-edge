@@ -120,6 +120,9 @@ class Car:
           cached_params = _cached_params
 
       fixed_fingerprint = (self.params.get("CarPlatformBundle") or {}).get("platform", None)
+      if fixed_fingerprint:
+        # the C3 panda drops off USB when OBD multiplexing turns on in the 2026 Passport, so skip the query when the car is known
+        os.environ["SKIP_FW_QUERY"] = "1"
       init_params_list_sp = sunnypilot_interfaces.initialize_params(self.params)
 
       self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, num_pandas, cached_params,
